@@ -1,6 +1,6 @@
 //! TTY-output sanitization to prevent terminal escape injection via filenames.
 
-use std::fmt::{Display, Formatter, Write};
+use std::fmt::{Display, Formatter};
 
 /// True for any char that is neither printable nor permitted whitespace (only HT).
 /// Covers C0/C1/DEL, bidi overrides, zero-width and format chars, and tag chars.
@@ -23,23 +23,116 @@ fn needs_escape(c: char) -> bool {
         )
 }
 
-/// Write the sanitized contents of `raw` to `f`.
-pub fn write_sanitized(f: &mut std::fmt::Formatter<'_>, raw: &str) -> std::fmt::Result {
-    // Would it be faster to do a pass to see if we don't need an escape and write
-    // the whole string first? Maybe with a faster check just for non-control ASCII?
-    for c in raw.chars() {
+#[inline]
+fn is_printable_ascii(b: u8) -> bool {
+    b.wrapping_sub(0x20) < 0x5F
+}
+
+/// Return the index of the first byte in `bytes` outside printable ASCII (`0x20..=0x7E`),
+/// or `bytes.len()` if all bytes are printable ASCII.
+///
+/// Uses a carry-free 8-byte SWAR check on little-endian `u64` words:
+/// - `lo = w & 0x7F..` clears bit 7 in every lane, so adding `<= 0x80` cannot carry across bytes
+///   or overflow `u64` (max lane sums: `0x7F + 0x60 = 0xDF`, `0x7F + 0x01 = 0x80`).
+/// - `w & 0x80..` sets lane bit 7 iff `b >= 0x80`.
+/// - `!(lo + 0x60..) & 0x80..` sets lane bit 7 iff `(b & 0x7F) < 0x20` (`0x80 - 0x20 = 0x60`).
+/// - `(lo + 0x01..) & 0x80..` sets lane bit 7 iff `(b & 0x7F) == 0x7F` (`0x80 - 0x7F = 0x01`).
+///
+/// Because `u64::from_le_bytes` puts byte `k` in bits `8*k..8*k+8`, `bad.trailing_zeros() >> 3`
+/// gives the lowest failing byte offset `0..8` on both little-endian and big-endian targets.
+#[inline]
+fn bad_printable_ascii_mask(w: u64) -> u64 {
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LOW_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const LO_ADD: u64 = 0x6060_6060_6060_6060;
+    const HI_ADD: u64 = 0x0101_0101_0101_0101;
+
+    let lo = w & LOW_MASK;
+    (w | !(lo + LO_ADD) | (lo + HI_ADD)) & HIGH_BITS
+}
+
+#[inline]
+fn first_non_printable_ascii(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len < 8 {
+        let mut i = 0;
+        while i < len {
+            if !is_printable_ascii(bytes[i]) {
+                return i;
+            }
+            i += 1;
+        }
+        return len;
+    }
+
+    let mut i = 0;
+    while i + 8 < len {
+        let w = u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let bad = bad_printable_ascii_mask(w);
+        if bad != 0 {
+            return i + (bad.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+
+    // `i + 8 >= len`, so every byte in `(len - 8)..i` is already verified printable ASCII
+    // and contributes zero bits to `bad`; any set bit lies at or after `i`.
+    let tail_start = len - 8;
+    let w = u64::from_le_bytes(bytes[tail_start..len].try_into().unwrap());
+    let bad = bad_printable_ascii_mask(w);
+    if bad != 0 {
+        return tail_start + (bad.trailing_zeros() >> 3) as usize;
+    }
+    len
+}
+
+#[inline(never)]
+fn write_sanitized_slow(
+    f: &mut std::fmt::Formatter<'_>,
+    raw: &str,
+    mut i: usize,
+) -> std::fmt::Result {
+    let bytes = raw.as_bytes();
+    let mut flushed = 0;
+
+    while i < bytes.len() {
+        // `i` is always at a UTF-8 char boundary: `first_non_printable_ascii` only
+        // advances over single-byte ASCII (`0x20..=0x7E`), and we step by `c.len_utf8()`.
+        let c = raw[i..].chars().next().unwrap();
+        let next = i + c.len_utf8();
         if needs_escape(c) {
+            if flushed < i {
+                f.write_str(&raw[flushed..i])?;
+            }
             let v = c as u32;
             if v <= 0xFF {
                 write!(f, "\\x{v:02X}")?;
             } else {
                 write!(f, "\\u{{{v:04X}}}")?;
             }
+            flushed = next;
+        }
+        if next < bytes.len() && is_printable_ascii(bytes[next]) {
+            i = next + first_non_printable_ascii(&bytes[next..]);
         } else {
-            f.write_char(c)?;
+            i = next;
         }
     }
+
+    if flushed < bytes.len() {
+        f.write_str(&raw[flushed..])?;
+    }
     Ok(())
+}
+
+/// Write the sanitized contents of `raw` to `f`.
+pub fn write_sanitized(f: &mut std::fmt::Formatter<'_>, raw: &str) -> std::fmt::Result {
+    let bytes = raw.as_bytes();
+    let first = first_non_printable_ascii(bytes);
+    if first == bytes.len() {
+        return f.write_str(raw);
+    }
+    write_sanitized_slow(f, raw, first)
 }
 
 // TODO: add something to sanitize paths directly instead of as strings.
@@ -179,5 +272,124 @@ mod tests {
         assert_eq!(out, attack);
         // TTY context: escapes apply.
         assert_eq!(sanitize_for_term(attack, true).to_string(), "x\\x1By");
+    }
+
+    #[test]
+    fn first_non_printable_ascii_boundaries_and_alignments() {
+        let boundary_bytes: [u8; 15] = [
+            0x00, 0x08, 0x09, 0x0A, 0x1F, 0x20, 0x21, 0x5A, 0x7D, 0x7E, 0x7F, 0x80, 0xBF, 0xC2,
+            0xFF,
+        ];
+
+        for len in 0..=24 {
+            let mut buf: Vec<u8> = (0..len).map(|i| 0x20 + (i as u8 % 0x5F)).collect();
+            assert_eq!(first_non_printable_ascii(&buf), len, "clean len={len}");
+
+            for pos in 0..len {
+                let saved = buf[pos];
+                for &b in &boundary_bytes {
+                    buf[pos] = b;
+                    let expected = if (0x20..=0x7E).contains(&b) { len } else { pos };
+                    assert_eq!(
+                        first_non_printable_ascii(&buf),
+                        expected,
+                        "len={len} pos={pos} byte={b:#04x}"
+                    );
+                }
+                buf[pos] = saved;
+            }
+        }
+    }
+
+    #[test]
+    fn write_sanitized_multi_segment_and_word_boundaries() {
+        use std::fmt::Write as _;
+
+        fn reference_sanitize(raw: &str) -> String {
+            let mut out = String::with_capacity(raw.len());
+            for c in raw.chars() {
+                if needs_escape(c) {
+                    let v = c as u32;
+                    if v <= 0xFF {
+                        write!(out, "\\x{v:02X}").unwrap();
+                    } else {
+                        write!(out, "\\u{{{v:04X}}}").unwrap();
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+
+        // Empty, short, exact word-multiple, and overlapping-tail lengths
+        for len in 0..=24 {
+            let clean: String = (0..len)
+                .map(|i| (0x20 + (i as u8 % 0x5F)) as char)
+                .collect();
+            assert_eq!(sanitize_string(&clean), clean);
+        }
+
+        // Escapes at start, word boundaries, consecutive escapes, trailing escapes,
+        // and clean Unicode/tab runs interleaved with escapes
+        let cases = [
+            "",
+            "\x1b",
+            "\x7f",
+            "\t",
+            "\x1b\x07\x7f",
+            "0123456\x1b",
+            "01234567\x1b",
+            "012345678\x1b",
+            "0123456789abcdef\x1b",
+            "0123456789abcdefg\x7fhijklmno",
+            "0123456789abcdef\tabcdefgh01234567",
+            "文档/résumé/🦀/heart\u{2764}\u{FE0F}.txt",
+            "012345678\u{202E}fil\u{202D}0123456789\x1b]52;c;abc\x1b\\文档.txt",
+            "prefix_0123456789\u{00AD}mid_0123456789\u{E0000}tail_0123456789\u{E007F}",
+            "trailing_escape_0123456789\r",
+        ];
+        for s in cases {
+            assert_eq!(sanitize_string(s), reference_sanitize(s), "case={s:?}");
+        }
+    }
+
+    #[test]
+    fn matches_reference_for_all_unicode_scalar_values() {
+        use std::fmt::Write as _;
+
+        let mut raw = String::with_capacity(4);
+        let mut actual = String::with_capacity(16);
+        let mut expected = String::with_capacity(16);
+
+        for cp in 0u32..=0x10_FFFF {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            raw.clear();
+            raw.push(c);
+            actual.clear();
+            write!(
+                actual,
+                "{}",
+                SanitizedStr {
+                    raw: &raw,
+                    is_safe: false
+                }
+            )
+            .unwrap();
+
+            expected.clear();
+            if needs_escape(c) {
+                if cp <= 0xFF {
+                    write!(expected, "\\x{cp:02X}").unwrap();
+                } else {
+                    write!(expected, "\\u{{{cp:04X}}}").unwrap();
+                }
+            } else {
+                expected.push(c);
+            }
+            assert_eq!(actual, expected, "mismatch at U+{cp:04X}");
+        }
     }
 }
